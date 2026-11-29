@@ -1,0 +1,2 @@
+# Run logs that vm-debloat.sh writes next to itself
+vm-debloat-*.log
