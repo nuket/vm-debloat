@@ -1,0 +1,9 @@
+# This repository is used from Linux and from Windows, often through a shared
+# folder that both see. Keep LF everywhere, whatever core.autocrlf says on the
+# machine: a shell script with CRLF line endings does not run on Linux, and
+# Windows PowerShell reads LF files without trouble.
+* text=auto eol=lf
+
+*.sh  text eol=lf
+*.ps1 text eol=lf
+*.md  text eol=lf
