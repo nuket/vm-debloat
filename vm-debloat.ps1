@@ -1112,7 +1112,15 @@ foreach ($g in $Plan.SpecialGroups) {
                 }
                 Say '  old temp files deleted (files in use stay)'
             }
-            if ($Plan.Special -match '^Component store') {
+            # DISM refuses (0x800f0806) while feature changes wait for a reboot,
+            # and removing features earlier in this run leaves exactly that.
+            $pendingOps = ($Done.Features.Count + $Done.Capabilities.Count) -gt 0 -or
+                (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending')
+            if (($Plan.Special -match '^Component store') -and $pendingOps) {
+                Say '  Component store: not cleaned yet, because Windows feature changes are waiting for a reboot.'
+                Say '  After the reboot, run:  .\vm-debloat.ps1 -Only cleanup'
+                $CleanupDeferred = $true
+            } elseif ($Plan.Special -match '^Component store') {
                 Say '  DISM /StartComponentCleanup, this takes several minutes...'
                 $rc = Invoke-Native 'dism.exe' @('/Online', '/Cleanup-Image', '/StartComponentCleanup', '/NoRestart')
                 if ($rc -ne 0) { Warn "DISM ended with exit code $rc. A pending reboot is the usual reason; reboot and re-run."; $Failed++ }
@@ -1163,6 +1171,7 @@ Say
 Say ("Free space on {0} {1:N1} GB -> {2:N1} GB" -f $env:SystemDrive, ($freeBefore / 1GB), ($freeAfter / 1GB))
 Say
 Say 'Done. Reboot when convenient: stopped services and removed features are only fully gone after it.'
+if ($CleanupDeferred) { Say 'After the reboot, to clean the Windows component store:  .\vm-debloat.ps1 -Only cleanup' }
 Say "To hand the freed space back to the host:  Optimize-Volume -DriveLetter $($env:SystemDrive.TrimEnd(':')) -ReTrim -Verbose"
 Say "To put services, tasks and settings back:  .\vm-debloat.ps1 -Undo '$UndoFile'"
 Say "Log: $Log"
