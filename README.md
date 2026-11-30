@@ -3,8 +3,8 @@
 `vm-debloat.sh` strips an Ubuntu Desktop VM down to what it is used for: a
 GNOME desktop where Claude Code edits code, pushes it to other machines and
 drives builds and tests there. It removes support for hardware the VM does not
-have, snaps, and desktop extras, and leaves GNOME, networking, SSH, git and the
-remote-control tools (VNC/RDP clients, xdotool, xvfb) alone.
+have, snaps, swap, and desktop extras, and leaves GNOME, networking, SSH, git
+and the remote-control tools (VNC/RDP clients, xdotool, xvfb) alone.
 
 Written for Ubuntu 26.04 on VirtualBox. The package lists are specific to that
 release; on anything else, start with `--dry-run`.
@@ -30,8 +30,8 @@ Close Firefox before a real run, and reboot afterwards.
 
 ## Removed by default
 
-About 1.4 GB of packages and 3 GB of snap images on this VM, plus 512 MB of
-RAM handed back after the reboot.
+About 1.4 GB of packages, 3 GB of snap images and a 4 GB swap file on this VM,
+plus 512 MB of RAM handed back after the reboot.
 
 | Group | What goes |
 |---|---|
@@ -49,6 +49,10 @@ RAM handed back after the reboot.
 | `a11y` | Orca screen reader, speech synthesis, braille |
 | `cjk-ime` | Chinese/Japanese input-method data left behind by the installer |
 | `docs` | offline help pages and the first-login wizard |
+| `swap` | every swap area: `/swap.img` (4 GB) and its line in `/etc/fstab`; see below |
+
+Every run also reports whether `/` is encrypted and whether the virtual disk
+accepts TRIM; see [Disk encryption and TRIM](#disk-encryption-and-trim).
 
 ## Opt-in groups
 
@@ -93,6 +97,68 @@ kdump reserves memory at boot for a crash kernel: 512 MB here, out of 4 GB.
 The `crash` group purges it, takes `crashkernel=` out of the GRUB configuration,
 and checks that `/boot/grub/grub.cfg` no longer contains it. The memory comes
 back at the next reboot.
+
+## Swap
+
+A VM that runs short of memory should be given more RAM by the host. Swap
+inside the guest only moves the shortage onto the virtual disk, and a swap file
+is 4 GB of the disk image that the host can never get back.
+
+The `swap` group, in order:
+
+1. Checks that what is currently swapped out fits into available RAM. If it
+   does not, it stops there and changes nothing.
+2. Runs `swapoff` on every active swap area and deletes the ones that are
+   files. A swap partition is turned off and otherwise left alone.
+3. Copies `/etc/fstab` to `/etc/fstab.vm-debloat-<timestamp>`, then removes the
+   swap lines from it, so nothing is switched back on at boot.
+
+It takes effect immediately; no reboot is needed. To get a swap file back:
+
+```
+sudo fallocate -l 4G /swap.img && sudo chmod 600 /swap.img && sudo mkswap /swap.img
+echo '/swap.img none swap sw 0 0' | sudo tee -a /etc/fstab
+sudo swapon -a
+```
+
+## Disk encryption and TRIM
+
+Space freed inside the guest only shrinks the disk image if the host hears
+about it. Two things prevent that, and every run checks for both under `/`:
+
+- **Encryption in the guest.** With LUKS, every block the host sees is random
+  data. Zeroed blocks are not zero on the host, so the image cannot be
+  compacted. Encrypt on the host instead if the data needs it.
+- **A virtual disk that does not accept discard.** Then `fstrim` has nothing
+  to talk to and freed blocks stay allocated in the image.
+
+The check is read-only. If `/` is encrypted the script says so and stops
+there: decrypting a root filesystem rewrites the whole partition and then
+needs `/etc/crypttab`, the initramfs and the boot configuration changed to
+match, and an interruption loses the disk. For a VM, reinstalling without
+encryption is the simple route. The alternative is to snapshot the VM and run
+`cryptsetup reencrypt --decrypt` from a live ISO. An Ubuntu install with
+TPM-backed encryption boots from a kernel snap and cannot be converted.
+
+VirtualBox leaves discard off by default, and this VM was found that way
+(`lsblk -D` shows `0B` for `sda`). To turn it on, power the VM off and run on
+the host:
+
+```
+VBoxManage storageattach "<vm>" --storagectl "<controller>" --port <n> --device 0 \
+    --nonrotational on --discard on
+```
+
+The controller name and port are in `VBoxManage showvminfo "<vm>"`. According
+to the VirtualBox manual this only works for VDI images. It has not been
+tested from this VM. Back in the guest:
+
+```
+lsblk -D             # DISC-GRAN and DISC-MAX are no longer 0B
+sudo fstrim -av      # hand back everything that is already free
+```
+
+After that Ubuntu's weekly `fstrim.timer`, enabled by default, keeps doing it.
 
 ## Guest Additions and the `toolchain` group
 
@@ -171,6 +237,10 @@ in the session, so log out and back in afterwards. To undo:
 - After removal it checks that `/etc/pam.d/common-*` does not reference a
   module that no longer exists, which would break sudo and login, and
   regenerates the files if it does.
+- Swap is only turned off if what is swapped out fits into available RAM, and
+  `/etc/fstab` is copied before it is edited.
+- A run that was interrupted can be repeated: it picks up whatever is left,
+  including the snapd pin and `~/snap`.
 
 ## Logs and undo
 

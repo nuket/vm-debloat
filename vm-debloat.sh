@@ -24,8 +24,8 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 #
-# vm-debloat.sh - strip real-hardware support, snaps and unused desktop extras
-# from an Ubuntu Desktop VM while keeping GNOME, networking, SSH and the
+# vm-debloat.sh - strip real-hardware support, snaps, swap and unused desktop
+# extras from an Ubuntu Desktop VM while keeping GNOME, networking, SSH and the
 # VirtualBox Guest Additions working. See README.md next to this file.
 #
 # Design rules:
@@ -131,6 +131,11 @@ group cjk-ime on "Leftover CJK input-method data from the installer" \
 
 group docs on "Offline help pages and the first-login wizard" \
     gnome-user-docs ubuntu-docs gnome-initial-setup
+
+# Handled specially, no packages: every active swap area is turned off, swap
+# files are deleted and the swap lines are taken out of /etc/fstab. A VM that
+# runs short of memory should be given more RAM by the host instead.
+group swap on "Swap files and the swap lines in /etc/fstab (give the VM more RAM instead)"
 
 # ---- opt-in with --with NAME: there is a real trade-off -------------------
 
@@ -287,6 +292,31 @@ snap_names() {
     snap list 2>/dev/null | awk 'NR > 1 {print $1}'
 }
 
+# Asks dpkg now, unlike is_installed, which answers from the list taken when
+# the script started.
+pkg_present() {
+    # shellcheck disable=SC2016  # ${db:Status-Abbrev} is dpkg-query's syntax
+    [[ $(dpkg-query -W -f='${db:Status-Abbrev}' "$1" 2>/dev/null) == i* ]]
+}
+
+SNAPD_PIN=/etc/apt/preferences.d/no-snapd.pref
+
+# What a completed snaps run would not have left behind.
+snap_leftovers() {
+    local d
+    [[ -e $SNAPD_PIN ]] || echo "pin"
+    for d in /home/*/snap /root/snap /var/cache/snapd; do
+        if [[ -d $d && ! -L $d ]]; then echo "$d"; fi
+    done
+    return 0
+}
+
+# Active swap areas, one per line: path type size_kb used_kb
+swap_active() { awk 'NR > 1 {print $1, $2, $3, $4}' /proc/swaps 2>/dev/null || true; }
+
+# Swap sources named in /etc/fstab, comment lines excluded.
+swap_in_fstab() { awk '$1 !~ /^#/ && $3 == "swap" {print $1}' /etc/fstab 2>/dev/null || true; }
+
 # --------------------------------------------------------------------------
 # --list
 # --------------------------------------------------------------------------
@@ -295,6 +325,7 @@ if ((LIST_ONLY)); then
         # shellcheck disable=SC2086
         present=$(installed_of ${GROUP_PKGS[$g]})
         [[ $g == snaps ]] && present+=$'\n'$(snap_names | sed 's/^/snap:/')
+        [[ $g == swap ]] && present+=$'\n'$({ swap_active | cut -d' ' -f1; swap_in_fstab; } | sort -u)
         printf '\n[%s] %s  (%s by default)\n' "$g" "${GROUP_DESC[$g]}" "${GROUP_DEFAULT[$g]}"
         if [[ -n ${present//[[:space:]]/} ]]; then
             echo "$present" | sed '/^$/d' | wrap
@@ -315,6 +346,9 @@ INSTALL=()        # packages to install / mark manual in the same transaction
 ACTIVE=()         # enabled groups
 WARNINGS=()       # shown before the confirmation prompt
 SNAPS=()          # installed snaps (when the snaps group is enabled)
+SNAP_LEFT=()      # snapd is already gone, but these snap_leftovers() remain
+SWAP_ACTIVE=()    # swap_active() rows (when the swap group is enabled)
+SWAP_FSTAB=()     # swap_in_fstab() entries
 KERNEL_SWAPPED=0  # 1 = generic->virtual meta swap planned, -1 = not possible
 FIREFOX_SWAP=0    # 1 = replace the Firefox snap with Mozilla's .deb
 
@@ -335,9 +369,16 @@ build_plan() {
         if ((!NO_FIREFOX)) && printf '%s\n' "${SNAPS[@]}" | grep -qx firefox; then
             FIREFOX_SWAP=1
         fi
-        if pgrep -x firefox >/dev/null 2>&1; then
+        if ((${#SNAPS[@]})) && pgrep -x firefox >/dev/null 2>&1; then
             WARNINGS+=("Firefox is running. Close it first so its profile is copied in a consistent state.")
         fi
+        # An earlier run that removed snapd but did not get to pin it.
+        if ! pkg_present snapd; then mapfile -t SNAP_LEFT < <(snap_leftovers); fi
+    fi
+
+    if group_enabled swap; then
+        mapfile -t SWAP_ACTIVE < <(swap_active)
+        mapfile -t SWAP_FSTAB < <(swap_in_fstab)
     fi
 
     if group_enabled kerneltools; then
@@ -498,13 +539,15 @@ remove_all_snaps() {
 }
 
 finish_snap_removal() {
-    if command -v snap >/dev/null 2>&1; then
+    # Not "command -v snap": bash remembers where it last ran a command from,
+    # so that still answers /usr/bin/snap after the purge has deleted it.
+    if pkg_present snapd; then
         echo "!! snapd is still installed; leaving ~/snap and the apt pin alone." >&2
         return 0
     fi
     # Without this, anything that depends on snapd (Ubuntu's firefox,
     # chromium-browser and thunderbird stubs) would quietly reinstall it.
-    cat >/etc/apt/preferences.d/no-snapd.pref <<EOF
+    cat >"$SNAPD_PIN" <<EOF
 # Written by vm-debloat.sh. Delete this file to allow snapd again.
 Package: snapd
 Pin: release a=*
@@ -515,7 +558,126 @@ EOF
         [[ -d $d && ! -L $d ]] && rm -rf --one-file-system -- "$d"
     done
     rm -rf /var/cache/snapd
-    echo "snapd purged and pinned (/etc/apt/preferences.d/no-snapd.pref); ~/snap removed."
+    echo "snapd purged and pinned ($SNAPD_PIN); ~/snap removed."
+}
+
+# --------------------------------------------------------------------------
+# Swap and storage
+# --------------------------------------------------------------------------
+
+show_swap_plan() {
+    local row path type size used
+    echo "Swap:"
+    for row in "${SWAP_ACTIVE[@]}"; do
+        read -r path type size used <<<"$row"
+        if [[ $type == file ]]; then
+            echo "    $path: $((size / 1024)) MB file, $((used / 1024)) MB in use. Turned off and deleted."
+        else
+            echo "    $path: $((size / 1024)) MB $type, $((used / 1024)) MB in use. Turned off; the device is left alone."
+        fi
+    done
+    if ((${#SWAP_FSTAB[@]})); then
+        echo "    /etc/fstab: swap line removed for ${SWAP_FSTAB[*]} (the old file is kept)."
+    fi
+}
+
+remove_swap() {
+    local rows=() srcs=() row path type size used src total_used=0 avail failed=0
+    mapfile -t rows < <(swap_active)   # again: usage has moved since the plan
+    for row in "${rows[@]}"; do
+        read -r path type size used <<<"$row"
+        total_used=$((total_used + used))
+    done
+    # swapoff first reads everything that is swapped out back into RAM.
+    avail=$(awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo)
+    if ((total_used >= 1024 && total_used + 131072 > avail)); then
+        echo "!! $((total_used / 1024)) MB is swapped out and only $((avail / 1024)) MB of RAM is available to take it back." >&2
+        echo "!! Swap is left as it is. Close something or give the VM more RAM, then re-run." >&2
+        return 0
+    fi
+
+    for row in "${rows[@]}"; do
+        read -r path type size used <<<"$row"
+        path=$(printf '%b' "$path")   # /proc/swaps writes a space as \040
+        if ! swapoff -- "$path"; then
+            echo "!! swapoff $path failed." >&2
+            failed=1
+        elif [[ $type == file && -f $path ]]; then
+            rm -f -- "$path"
+            echo "  $path: turned off and deleted ($((size / 1024)) MB)"
+        else
+            echo "  $path: turned off. The $type itself is untouched."
+        fi
+    done
+    if ((failed)); then
+        echo "!! /etc/fstab is left as it is; fix the problem and re-run." >&2
+        return 0
+    fi
+
+    mapfile -t srcs < <(swap_in_fstab)
+    if ((${#srcs[@]})); then
+        local backup=/etc/fstab.vm-debloat-$STAMP tmp
+        cp -a /etc/fstab "$backup"
+        tmp=$(mktemp /etc/fstab.XXXXXX)
+        awk '$1 ~ /^#/ || $3 != "swap"' /etc/fstab >"$tmp"
+        chmod --reference=/etc/fstab "$tmp"
+        mv -f "$tmp" /etc/fstab
+        echo "  /etc/fstab: swap line removed for ${srcs[*]}; the old file is $backup"
+        # Swap files that were listed but not switched on.
+        for src in "${srcs[@]}"; do
+            [[ $src == /* && $src != /dev/* && -f $src ]] || continue
+            [[ $(blkid -o value -s TYPE -- "$src" 2>/dev/null) == swap ]] || continue
+            rm -f -- "$src"
+            echo "  $src: deleted"
+        done
+        # Drops the swap unit systemd generated from the old fstab.
+        systemctl daemon-reload || true
+    fi
+
+    if [[ -n $(swap_active) ]]; then
+        echo "!! Swap is still active:" >&2
+        swap_active | sed 's/^/     /' >&2
+    else
+        echo "  No swap is active."
+    fi
+}
+
+# Read-only. Both findings decide whether freed blocks can go back to the
+# host: dm-crypt in the guest makes every block look like random data, so the
+# host cannot recognise zeroed ones, and a virtual disk that does not accept
+# discard never hears about freed blocks at all.
+storage_report() {
+    local src dev name type disc fstype enc=() nodisc=() disks=0
+    src=$(findmnt -no SOURCE / 2>/dev/null) || true
+    dev=${src%%\[*}   # btrfs reports /dev/sda2[/@]
+    echo "Storage under /:"
+    if [[ ! -b $dev ]]; then
+        echo "    '${src:-unknown}' is not a plain block device; encryption and discard were not checked."
+        return 0
+    fi
+    # The filesystem's device and everything it is stacked on, down to the disk.
+    while read -r name type disc fstype; do
+        if [[ $type == crypt || $fstype == crypto_LUKS ]]; then enc+=("$name"); fi
+        if [[ $type == disk ]]; then
+            disks=$((disks + 1))
+            if [[ $disc == 0 ]]; then nodisc+=("$name"); fi
+        fi
+    done < <(lsblk -s -r -n -b -o NAME,TYPE,DISC-MAX,FSTYPE "$dev" 2>/dev/null)
+
+    if ((${#enc[@]})); then
+        echo "    encryption: YES, on ${enc[*]}"
+        WARNINGS+=("/ is on an encrypted volume (${enc[*]}). The host sees only random data, so zeroed blocks cannot be reclaimed. This script does not decrypt a root filesystem; see README: Disk encryption and TRIM.")
+    else
+        echo "    encryption: none ($dev)"
+    fi
+    if ((disks == 0)); then
+        echo "    discard:    could not be checked"
+    elif ((${#nodisc[@]})); then
+        echo "    discard:    NOT accepted by ${nodisc[*]}"
+        WARNINGS+=("The virtual disk ${nodisc[*]} does not accept discard, so TRIM never reaches the host and freed space stays allocated in the disk image. This is a setting of the VM, changed on the host; see README: Disk encryption and TRIM.")
+    else
+        echo "    discard:    accepted by the virtual disk"
+    fi
 }
 
 # Put the .deb Firefox where the snap one was in the dock. Best effort.
@@ -591,65 +753,69 @@ main() {
     fi
 
     build_plan
+    echo "Groups: ${ACTIVE[*]:-<none>}"
 
-    if ((${#REMOVE[@]} == 0 && ${#SNAPS[@]} == 0)); then
-        echo "Nothing to do: none of the selected packages are installed."
-        exit 0
-    fi
+    # Packages are one part of the plan; snaps, snap leftovers and swap are
+    # the others, and any of them can be the only thing left to do.
+    local have_pkgs=0 have_swap=0
+    if ((${#REMOVE[@]})); then have_pkgs=1; fi
+    if ((${#SWAP_ACTIVE[@]} + ${#SWAP_FSTAB[@]})); then have_swap=1; fi
 
     # One apt transaction: "pkg-" means remove, bare names mean install.
     local apt_args=(install --purge --auto-remove --no-install-recommends) p r
-    apt_args+=("${INSTALL[@]}")
-    for p in "${REMOVE[@]}"; do apt_args+=("$p-"); done
+    local will_remove=() will_install=() collateral=() problems=()
 
-    # ---- simulate and vet -------------------------------------------------
-    echo "Groups: ${ACTIVE[*]}"
-    echo "Simulating..."
-    local sim
-    if ! sim=$(apt-get -s "${apt_args[@]}" 2>&1); then
-        echo "$sim" | tail -n 20 >&2
-        echo "!! apt could not resolve the plan; nothing was changed." >&2
-        exit 1
-    fi
+    if ((have_pkgs)); then
+        apt_args+=("${INSTALL[@]}")
+        for p in "${REMOVE[@]}"; do apt_args+=("$p-"); done
 
-    local will_remove will_install collateral problems=()
-    mapfile -t will_remove < <(echo "$sim" | awk '$1 == "Remv" || $1 == "Purg" {print $2}' | sed 's/:.*//' | sort -u)
-    mapfile -t will_install < <(echo "$sim" | awk '$1 == "Inst" {print $2}' | sort -u)
-
-    for p in "${PROTECTED[@]}"; do
-        for r in "${will_remove[@]}"; do
-            [[ $p == "$r" ]] && problems+=("$p (protected)")
-        done
-    done
-    # Anything you installed by hand that this script did not name explicitly.
-    local named=" ${REMOVE[*]} "
-    for r in "${will_remove[@]}"; do
-        if grep -qxF -- "$r" "$MANUAL_FILE" && [[ $named != *" $r "* ]]; then
-            problems+=("$r (manually installed)")
+        # ---- simulate and vet ---------------------------------------------
+        echo "Simulating..."
+        local sim
+        if ! sim=$(apt-get -s "${apt_args[@]}" 2>&1); then
+            echo "$sim" | tail -n 20 >&2
+            echo "!! apt could not resolve the plan; nothing was changed." >&2
+            exit 1
         fi
-    done
-    if ((${#problems[@]})); then
-        echo "!! Refusing to continue. The plan would also remove:" >&2
-        printf '     %s\n' "${problems[@]}" >&2
-        echo "   Nothing was changed. Try --skip on the group responsible." >&2
-        exit 1
-    fi
 
-    mapfile -t collateral < <(comm -23 <(printf '%s\n' "${will_remove[@]}") <(printf '%s\n' "${REMOVE[@]}"))
+        mapfile -t will_remove < <(echo "$sim" | awk '$1 == "Remv" || $1 == "Purg" {print $2}' | sed 's/:.*//' | sort -u)
+        mapfile -t will_install < <(echo "$sim" | awk '$1 == "Inst" {print $2}' | sort -u)
 
-    # ---- show the plan ----------------------------------------------------
-    echo
-    echo "Packages requested (${#REMOVE[@]}):"
-    printf '%s\n' "${REMOVE[@]}" | wrap
-    echo
-    echo "No longer needed once those are gone (${#collateral[@]}):"
-    printf '%s\n' "${collateral[@]}" | wrap
-    if ((${#will_install[@]})); then
+        for p in "${PROTECTED[@]}"; do
+            for r in "${will_remove[@]}"; do
+                [[ $p == "$r" ]] && problems+=("$p (protected)")
+            done
+        done
+        # Anything you installed by hand that this script did not name explicitly.
+        local named=" ${REMOVE[*]} "
+        for r in "${will_remove[@]}"; do
+            if grep -qxF -- "$r" "$MANUAL_FILE" && [[ $named != *" $r "* ]]; then
+                problems+=("$r (manually installed)")
+            fi
+        done
+        if ((${#problems[@]})); then
+            echo "!! Refusing to continue. The plan would also remove:" >&2
+            printf '     %s\n' "${problems[@]}" >&2
+            echo "   Nothing was changed. Try --skip on the group responsible." >&2
+            exit 1
+        fi
+
+        mapfile -t collateral < <(comm -23 <(printf '%s\n' "${will_remove[@]}") <(printf '%s\n' "${REMOVE[@]}"))
+
+        # ---- show the plan ------------------------------------------------
         echo
-        echo "Installed in exchange (${#will_install[@]}): ${will_install[*]}"
+        echo "Packages requested (${#REMOVE[@]}):"
+        printf '%s\n' "${REMOVE[@]}" | wrap
+        echo
+        echo "No longer needed once those are gone (${#collateral[@]}):"
+        printf '%s\n' "${collateral[@]}" | wrap
+        if ((${#will_install[@]})); then
+            echo
+            echo "Installed in exchange (${#will_install[@]}): ${will_install[*]}"
+        fi
+        echo
+        echo "Packages: ${#will_remove[@]}, about $(printf '%s\n' "${will_remove[@]}" | size_mb) MB of installed size."
     fi
-    echo
-    echo "Packages: ${#will_remove[@]}, about $(printf '%s\n' "${will_remove[@]}" | size_mb) MB of installed size."
 
     if ((${#SNAPS[@]})); then
         local snap_mb
@@ -663,9 +829,24 @@ main() {
         elif printf '%s\n' "${SNAPS[@]}" | grep -qx firefox; then
             echo "    Firefox: removed and NOT replaced; profile copied to ~/.mozilla."
         fi
+    elif ((${#SNAP_LEFT[@]})); then
+        echo
+        echo "Snaps: snapd is already gone. Left to do:"
+        for p in "${SNAP_LEFT[@]}"; do
+            if [[ $p == pin ]]; then
+                echo "    pin snapd in $SNAPD_PIN so nothing can reinstall it"
+            else
+                echo "    delete $p"
+            fi
+        done
     fi
 
-    if group_enabled crash; then
+    if ((have_swap)); then
+        echo
+        show_swap_plan
+    fi
+
+    if group_enabled crash && ((have_pkgs)); then
         local reserved
         reserved=$(cat /sys/kernel/kexec_crash_size 2>/dev/null || echo 0)
         if ((reserved > 0)); then
@@ -674,9 +855,18 @@ main() {
         fi
     fi
 
+    echo
+    storage_report
+
     if ((${#WARNINGS[@]})); then
         echo
         printf '%s\n' "${WARNINGS[@]}" | sed 's/^/WARNING: /' | fold -s -w 78
+    fi
+
+    if ((!have_pkgs && !have_swap && ${#SNAPS[@]} == 0 && ${#SNAP_LEFT[@]} == 0)); then
+        echo
+        echo "Nothing to do: none of the selected packages, snaps or swap areas are present."
+        exit 0
     fi
 
     if ((DRY_RUN)); then
@@ -700,18 +890,20 @@ main() {
         [[ ${answer:-} == [yY]* ]] || { echo "Aborted; nothing was changed."; exit 0; }
     fi
 
-    {
-        echo "# vm-debloat $(date -Is)  groups: ${ACTIVE[*]}"
-        echo "# To restore the packages: sudo apt install \$(grep -v '^#' '$REMOVED_LOG')"
-        ((${#SNAPS[@]})) && echo "# Snaps removed: ${SNAPS[*]}"
-        printf '%s\n' "${will_remove[@]}"
-    } >"$REMOVED_LOG"
+    if ((have_pkgs)); then
+        {
+            echo "# vm-debloat $(date -Is)  groups: ${ACTIVE[*]}"
+            echo "# To restore the packages: sudo apt install \$(grep -v '^#' '$REMOVED_LOG')"
+            ((${#SNAPS[@]})) && echo "# Snaps removed: ${SNAPS[*]}"
+            printf '%s\n' "${will_remove[@]}"
+        } >"$REMOVED_LOG"
 
-    # Fetch everything first, so a network problem cannot interrupt the run
-    # half-way through.
-    echo
-    echo "== Downloading"
-    apt-get -y -d "${apt_args[@]}"
+        # Fetch everything first, so a network problem cannot interrupt the
+        # run half-way through.
+        echo
+        echo "== Downloading"
+        apt-get -y -d "${apt_args[@]}"
+    fi
 
     if ((${#SNAPS[@]})); then
         echo
@@ -732,22 +924,34 @@ main() {
         remove_all_snaps
     fi
 
-    echo
-    echo "== Removing packages"
-    DEBIAN_FRONTEND=noninteractive apt-get -y "${apt_args[@]}"
+    if ((have_pkgs)); then
+        echo
+        echo "== Removing packages"
+        DEBIAN_FRONTEND=noninteractive apt-get -y "${apt_args[@]}"
+    fi
+
+    if ((have_swap)); then
+        echo
+        echo "== Removing swap"
+        remove_swap
+    fi
 
     echo
     echo "== Finishing"
-    if ((${#SNAPS[@]})) || group_enabled snaps; then
+    if group_enabled snaps && { ((${#SNAPS[@]} + ${#SNAP_LEFT[@]})) || is_installed snapd; }; then
         finish_snap_removal
-        ((FIREFOX_SWAP)) && fix_dock
+        if ((FIREFOX_SWAP)); then fix_dock; fi
     fi
-    if group_enabled crash; then drop_crashkernel; fi
+    if group_enabled crash && ((have_pkgs)); then drop_crashkernel; fi
     check_pam || exit 1
 
     echo
-    echo "Done. Reboot when convenient: the initramfs and boot configuration changed."
-    echo "To restore the packages: sudo apt install \$(grep -v '^#' '$REMOVED_LOG')"
+    if ((have_pkgs)); then
+        echo "Done. Reboot when convenient: the initramfs and boot configuration changed."
+        echo "To restore the packages: sudo apt install \$(grep -v '^#' '$REMOVED_LOG')"
+    else
+        echo "Done."
+    fi
 }
 
 STAMP=$(date +%Y%m%d-%H%M%S)
