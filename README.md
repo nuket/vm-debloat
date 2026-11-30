@@ -141,17 +141,37 @@ encryption is the simple route. The alternative is to snapshot the VM and run
 TPM-backed encryption boots from a kernel snap and cannot be converted.
 
 VirtualBox leaves discard off by default, and this VM was found that way
-(`lsblk -D` shows `0B` for `sda`). To turn it on, power the VM off and run on
-the host:
+(`lsblk -D` shows `0B` for `sda`). `vm-enable-trim.sh` turns it on. It runs on
+the **host**, as the user who owns the VM (not with sudo), with the VM shut
+down:
 
 ```
-VBoxManage storageattach "<vm>" --storagectl "<controller>" --port <n> --device 0 \
+./vm-enable-trim.sh --dry-run "$HOME/VirtualBox VMs/<vm>"   # status and plan only
+./vm-enable-trim.sh "$HOME/VirtualBox VMs/<vm>"             # asks, then enables
+```
+
+It finds the VM registered in that folder, lists each attached disk image with
+its format and current setting, and after confirmation runs this for each one,
+then reads the settings back:
+
+```
+VBoxManage storageattach <uuid> --storagectl "<controller>" --port <n> --device <n> \
     --nonrotational on --discard on
 ```
 
-The controller name and port are in `VBoxManage showvminfo "<vm>"`. According
-to the VirtualBox manual this only works for VDI images. It has not been
-tested from this VM. Back in the guest:
+- Only VDI images are changed, because the VirtualBox manual limits discard to
+  that format. Other images are listed with the reason and left alone.
+- It refuses while the VM is running or has a saved state.
+- A copy of a VM folder is not accepted in place of the registered original,
+  even though both carry the same UUID.
+- VirtualBox documents the setting but it is not widely used. Copy the image
+  first if there is no backup.
+
+The script has been tested against a stand-in for `VBoxManage` that follows
+the output formats in VirtualBox's source, not against a real host. Start with
+`--dry-run`.
+
+Back in the guest:
 
 ```
 lsblk -D             # DISC-GRAN and DISC-MAX are no longer 0B
