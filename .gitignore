@@ -1,2 +1,4 @@
 # Run logs that vm-debloat.sh writes next to itself
 vm-debloat-*.log
+# Undo records that vm-debloat.ps1 writes next to itself
+vm-debloat-*-undo.json

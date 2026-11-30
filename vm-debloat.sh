@@ -682,7 +682,7 @@ storage_report() {
 
     if ((${#enc[@]})); then
         echo "    encryption: YES, on ${enc[*]}"
-        WARNINGS+=("/ is on an encrypted volume (${enc[*]}). The host sees only random data, so zeroed blocks cannot be reclaimed. This script does not decrypt a root filesystem; see README: Disk encryption and TRIM.")
+        WARNINGS+=("/ is on an encrypted volume (${enc[*]}). The host sees only random data, so zeroed blocks cannot be reclaimed. This script does not decrypt a root filesystem; see README, 'VM host: disk encryption and TRIM'.")
     else
         echo "    encryption: none ($dev)"
     fi
@@ -692,11 +692,11 @@ storage_report() {
     fi
     if ((${#nvme[@]})); then
         echo "    discard:    NOT accepted by ${nvme[*]}: VirtualBox's NVMe controller has no TRIM"
-        WARNINGS+=("The virtual disk ${nvme[*]} hangs off VirtualBox's NVMe controller, which does not implement TRIM, so freed space stays allocated in the disk image. Turning discard on for the disk on the host changes nothing; the disk has to move to a SATA controller. See README: Disk encryption and TRIM.")
+        WARNINGS+=("The virtual disk ${nvme[*]} hangs off VirtualBox's NVMe controller, which does not implement TRIM, so freed space stays allocated in the disk image. Turning discard on for the disk on the host changes nothing; the disk has to move to a SATA controller. See README, 'VM host: disk encryption and TRIM'.")
     fi
     if ((${#nodisc[@]})); then
         echo "    discard:    NOT accepted by ${nodisc[*]}"
-        WARNINGS+=("The virtual disk ${nodisc[*]} does not accept discard, so TRIM never reaches the host and freed space stays allocated in the disk image. This is a setting of the VM, changed on the host; see README: Disk encryption and TRIM.")
+        WARNINGS+=("The virtual disk ${nodisc[*]} does not accept discard, so TRIM never reaches the host and freed space stays allocated in the disk image. This is a setting of the VM, changed on the host; see README, 'VM host: disk encryption and TRIM'.")
     fi
     if ((${#nvme[@]} + ${#nodisc[@]} == 0)); then
         echo "    discard:    accepted by the virtual disk"

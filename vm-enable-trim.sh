@@ -29,7 +29,7 @@
 #
 # Given a VM's folder it finds the VM that is registered there, shows whether
 # each of its disks passes TRIM (discard) through to the image file, and after
-# confirmation turns that on. See README.md: Disk encryption and TRIM.
+# confirmation turns that on. See README.md, 'VM host: disk encryption and TRIM'.
 #
 # The VM and its disks are read from "VBoxManage showvminfo --machinereadable".
 # The key names used below are the ones VBoxManageInfo.cpp prints. It avoids
@@ -241,7 +241,7 @@ collect_disks() {
                 # commands, and Dataset Management is one, so the guest never
                 # sees TRIM on it. The discard setting is stored but unused.
                 plan=skip
-                note="VirtualBox's NVMe controller does not implement TRIM, whatever this setting says. Move the disk to a SATA controller; see README: Disk encryption and TRIM."
+                note="VirtualBox's NVMe controller does not implement TRIM, whatever this setting says. Move the disk to a SATA controller; see README, 'VM host: disk encryption and TRIM'."
             elif [[ $fmt != VDI ]]; then
                 plan=skip
                 note="VirtualBox only passes TRIM through for VDI images. Convert it with 'VBoxManage clonemedium --format VDI' and attach the copy."
@@ -386,3 +386,12 @@ echo
 echo "Done. Start the VM, then in a Linux guest:"
 echo "    lsblk -D           DISC-GRAN and DISC-MAX are no longer 0B"
 echo "    sudo fstrim -av    hands back everything that is already free"
+echo
+echo "In a Windows guest, in PowerShell run as administrator:"
+echo "    fsutil behavior query DisableDeleteNotify"
+echo "                       0 means Windows sends TRIM, which is the default"
+echo "    Get-PhysicalDisk | Select-Object FriendlyName, MediaType"
+echo "                       the disk is now listed as SSD"
+echo "    Optimize-Volume -DriveLetter C -ReTrim -Verbose"
+echo "                       hands back everything that is already free; repeat"
+echo "                       for every other drive letter"
