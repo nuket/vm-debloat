@@ -189,13 +189,14 @@ medium_field() { # $1 = output of showmediuminfo, $2 = label
 }
 
 # One entry per attached hard disk image. PLAN is "enable", "on" (nothing to
-# do) or "skip"; NOTE says why.
-D_CTL=() D_PORT=() D_DEV=() D_PATH=() D_DISCARD=() D_NONROT=() D_DESC=() D_PLAN=() D_NOTE=()
+# do) or "skip"; NOTE says why. CTYPE is the controller type as showvminfo
+# prints it: IntelAhci, NVMe, VirtioSCSI, LsiLogic, ...
+D_CTL=() D_CTYPE=() D_PORT=() D_DEV=() D_PATH=() D_DISCARD=() D_NONROT=() D_DESC=() D_PLAN=() D_NOTE=()
 
 collect_disks() {
     local n=0 i ctl ctype key rest port dev path uuid minfo fmt variant cap size parent
     local discard nonrot desc plan note re='^([0-9]+)-([0-9]+)$'
-    D_CTL=() D_PORT=() D_DEV=() D_PATH=() D_DISCARD=() D_NONROT=() D_DESC=() D_PLAN=() D_NOTE=()
+    D_CTL=() D_CTYPE=() D_PORT=() D_DEV=() D_PATH=() D_DISCARD=() D_NONROT=() D_DESC=() D_PLAN=() D_NOTE=()
 
     while mr_has "storagecontrollername$n"; do
         ctl=$(mr "storagecontrollername$n")
@@ -235,7 +236,13 @@ collect_disks() {
             discard=$(mr "$ctl-discard-$port-$dev")
             nonrot=$(mr "$ctl-nonrotational-$port-$dev")
             note=''
-            if [[ $fmt != VDI ]]; then
+            if [[ $ctype == NVMe ]]; then
+                # The NVMe emulation (DevNVMe.cpp) advertises no optional NVM
+                # commands, and Dataset Management is one, so the guest never
+                # sees TRIM on it. The discard setting is stored but unused.
+                plan=skip
+                note="VirtualBox's NVMe controller does not implement TRIM, whatever this setting says. Move the disk to a SATA controller; see README: Disk encryption and TRIM."
+            elif [[ $fmt != VDI ]]; then
                 plan=skip
                 note="VirtualBox only passes TRIM through for VDI images. Convert it with 'VBoxManage clonemedium --format VDI' and attach the copy."
             elif [[ $discard == on && $nonrot == on ]]; then
@@ -247,7 +254,7 @@ collect_disks() {
                 note="This is the differencing image of a snapshot. Only it can shrink; the images the snapshot is made of never change."
             fi
 
-            D_CTL+=("$ctl") D_PORT+=("$port") D_DEV+=("$dev") D_PATH+=("$path")
+            D_CTL+=("$ctl") D_CTYPE+=("$ctype") D_PORT+=("$port") D_DEV+=("$dev") D_PATH+=("$path")
             D_DISCARD+=("${discard:-unknown}") D_NONROT+=("${nonrot:-unknown}")
             D_DESC+=("$desc") D_PLAN+=("$plan") D_NOTE+=("$note")
         done
@@ -257,7 +264,8 @@ collect_disks() {
 show_disks() {
     local i trim
     for ((i = 0; i < ${#D_CTL[@]}; i++)); do
-        if [[ ${D_DISCARD[i]} == on ]]; then trim=ON; else trim=off; fi
+        if [[ ${D_CTYPE[i]} == NVMe ]]; then trim="never on an NVMe controller"
+        elif [[ ${D_DISCARD[i]} == on ]]; then trim=ON; else trim=off; fi
         echo "  ${D_CTL[i]}, port ${D_PORT[i]}, device ${D_DEV[i]}"
         echo "      image:   ${D_PATH[i]}"
         echo "      format:  ${D_DESC[i]}"

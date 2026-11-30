@@ -642,12 +642,21 @@ remove_swap() {
     fi
 }
 
+# One field of a KEY="value" line as printed by lsblk -P.
+lsblk_col() {
+    [[ $2 =~ (^|[[:space:]])$1=\"([^\"]*)\" ]] && printf '%s' "${BASH_REMATCH[2]}"
+    return 0
+}
+
 # Read-only. Both findings decide whether freed blocks can go back to the
 # host: dm-crypt in the guest makes every block look like random data, so the
 # host cannot recognise zeroed ones, and a virtual disk that does not accept
-# discard never hears about freed blocks at all.
+# discard never hears about freed blocks at all. A disk on VirtualBox's NVMe
+# controller never accepts it: the emulation (DevNVMe.cpp) tells the guest it
+# supports no optional NVM commands, and Dataset Management, NVMe's TRIM, is
+# one of those. The disk's discard setting on the host does not change that.
 storage_report() {
-    local src dev name type disc fstype enc=() nodisc=() disks=0
+    local src dev line name type disc fstype tran enc=() nodisc=() nvme=() disks=0
     src=$(findmnt -no SOURCE / 2>/dev/null) || true
     dev=${src%%\[*}   # btrfs reports /dev/sda2[/@]
     echo "Storage under /:"
@@ -655,14 +664,21 @@ storage_report() {
         echo "    '${src:-unknown}' is not a plain block device; encryption and discard were not checked."
         return 0
     fi
-    # The filesystem's device and everything it is stacked on, down to the disk.
-    while read -r name type disc fstype; do
+    # The filesystem's device and everything it is stacked on, down to the
+    # disk. KEY="value" output: in the plain form an empty column disappears
+    # and the ones after it shift left.
+    while IFS= read -r line; do
+        name=$(lsblk_col NAME "$line") type=$(lsblk_col TYPE "$line")
+        disc=$(lsblk_col DISC-MAX "$line") fstype=$(lsblk_col FSTYPE "$line")
+        tran=$(lsblk_col TRAN "$line")
         if [[ $type == crypt || $fstype == crypto_LUKS ]]; then enc+=("$name"); fi
         if [[ $type == disk ]]; then
             disks=$((disks + 1))
-            if [[ $disc == 0 ]]; then nodisc+=("$name"); fi
+            if [[ $disc == 0 ]]; then
+                if [[ $tran == nvme ]]; then nvme+=("$name"); else nodisc+=("$name"); fi
+            fi
         fi
-    done < <(lsblk -s -r -n -b -o NAME,TYPE,DISC-MAX,FSTYPE "$dev" 2>/dev/null)
+    done < <(lsblk -s -P -n -b -o NAME,TYPE,DISC-MAX,FSTYPE,TRAN "$dev" 2>/dev/null)
 
     if ((${#enc[@]})); then
         echo "    encryption: YES, on ${enc[*]}"
@@ -672,10 +688,17 @@ storage_report() {
     fi
     if ((disks == 0)); then
         echo "    discard:    could not be checked"
-    elif ((${#nodisc[@]})); then
+        return 0
+    fi
+    if ((${#nvme[@]})); then
+        echo "    discard:    NOT accepted by ${nvme[*]}: VirtualBox's NVMe controller has no TRIM"
+        WARNINGS+=("The virtual disk ${nvme[*]} hangs off VirtualBox's NVMe controller, which does not implement TRIM, so freed space stays allocated in the disk image. Turning discard on for the disk on the host changes nothing; the disk has to move to a SATA controller. See README: Disk encryption and TRIM.")
+    fi
+    if ((${#nodisc[@]})); then
         echo "    discard:    NOT accepted by ${nodisc[*]}"
         WARNINGS+=("The virtual disk ${nodisc[*]} does not accept discard, so TRIM never reaches the host and freed space stays allocated in the disk image. This is a setting of the VM, changed on the host; see README: Disk encryption and TRIM.")
-    else
+    fi
+    if ((${#nvme[@]} + ${#nodisc[@]} == 0)); then
         echo "    discard:    accepted by the virtual disk"
     fi
 }

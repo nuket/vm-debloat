@@ -130,7 +130,9 @@ about it. Two things prevent that, and every run checks for both under `/`:
   data. Zeroed blocks are not zero on the host, so the image cannot be
   compacted. Encrypt on the host instead if the data needs it.
 - **A virtual disk that does not accept discard.** Then `fstrim` has nothing
-  to talk to and freed blocks stay allocated in the image.
+  to talk to and freed blocks stay allocated in the image. Either discard is
+  off for the disk, or the disk hangs off VirtualBox's NVMe controller, which
+  cannot do it at all; see below.
 
 The check is read-only. If `/` is encrypted the script says so and stops
 there: decrypting a root filesystem rewrites the whole partition and then
@@ -141,8 +143,8 @@ encryption is the simple route. The alternative is to snapshot the VM and run
 TPM-backed encryption boots from a kernel snap and cannot be converted.
 
 VirtualBox leaves discard off by default, and this VM was found that way
-(`lsblk -D` shows `0B` for `sda`). `vm-enable-trim.sh` turns it on. It runs on
-the **host**, as the user who owns the VM (not with sudo), with the VM shut
+(`lsblk -D` shows `0B` for the disk). `vm-enable-trim.sh` turns it on. It runs
+on the **host**, as the user who owns the VM (not with sudo), with the VM shut
 down:
 
 ```
@@ -161,6 +163,8 @@ VBoxManage storageattach <uuid> --storagectl "<controller>" --port <n> --device 
 
 - Only VDI images are changed, because the VirtualBox manual limits discard to
   that format. Other images are listed with the reason and left alone.
+- Disks on an NVMe controller are listed and left alone too, because the
+  setting does nothing there; see the next section.
 - It refuses while the VM is running or has a saved state.
 - A copy of a VM folder is not accepted in place of the registered original,
   even though both carry the same UUID.
@@ -170,6 +174,53 @@ VBoxManage storageattach <uuid> --storagectl "<controller>" --port <n> --device 
 The script has been tested against a stand-in for `VBoxManage` that follows
 the output formats in VirtualBox's source, not against a real host. Start with
 `--dry-run`.
+
+### The NVMe controller has no TRIM
+
+VirtualBox's NVMe emulation does not implement TRIM. In its reply to Identify
+Controller it sets the optional-command field (ONCS) to zero, and the only I/O
+commands it handles are Flush, Read and Write; the Dataset Management command
+that carries TRIM in NVMe is not among them, and the namespace code carries a
+`@todo ... implement discarding`. This is in
+`src/VBox/Devices/Storage/DevNVMe.cpp`, open source since VirtualBox 7.2.0
+(the file was in the extension pack before). The SATA (AHCI) emulation and the
+SCSI ones ask the medium for the discard feature and advertise TRIM or UNMAP
+when it is on; the NVMe one never asks.
+
+The result is a VM where the host says `discard on` for the disk and the guest
+says the opposite at the same time:
+
+```
+$ cat /sys/class/nvme/nvme0/model
+ORCL-VBOX-NVME-VER12
+$ lsblk -D /dev/nvme0n1
+NAME    DISC-ALN DISC-GRAN DISC-MAX DISC-ZERO
+nvme0n1        0        0B       0B         0
+```
+
+The guest kernel sets `DISC-MAX` from the ONCS bit, so `0B` here is the
+controller, not a guest setting. Both scripts recognise the case:
+`vm-debloat.sh` names the NVMe controller in its warning, and
+`vm-enable-trim.sh` lists the disk as `never on an NVMe controller` and does
+not touch it.
+
+The fix is to attach the disk to a SATA controller instead, on the host, with
+the VM shut down. The controller names below are the defaults; `--dry-run`
+prints the real ones.
+
+```
+VBoxManage storagectl <vm> --name SATA --add sata --portcount 1   # if the VM has no SATA controller
+VBoxManage storageattach <vm> --storagectl NVMe --port 0 --device 0 --medium none
+VBoxManage storageattach <vm> --storagectl SATA --port 0 --device 0 --type hdd \
+    --medium "<path to the .vdi>" --nonrotational on --discard on
+```
+
+Ubuntu mounts `/` and the EFI partition by UUID, so the disk turning from
+`nvme0n1` into `sda` does not matter to the guest. The boot entry in the VM's
+EFI variable store does name the NVMe path, though; if the VM does not boot
+afterwards, start the "UEFI VirtualBox Hard Disk" entry from the firmware's
+boot menu once and Ubuntu's shim takes it from there. This move has not been
+tested here; take a snapshot first.
 
 Back in the guest:
 
